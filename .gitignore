@@ -1,0 +1,11 @@
+output/
+dashboard/*
+!dashboard/contoh-owner.html
+!dashboard/dashboard-owner.html
+!dashboard/assets/
+!dashboard/assets/**
+__pycache__/
+*.pyc
+*-mandiri.html
+.DS_Store
+*.backup-*

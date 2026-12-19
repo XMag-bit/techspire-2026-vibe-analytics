@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dashboard Kopi Kawi</title>
+<!-- Chart.js: file lokal dulu (jalan offline), kalau tidak ada pakai CDN -->
+<script src="../vendor/chart.umd.min.js"></script>
+<script>window.Chart || document.write('<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"><\/script>');</script>
+<!-- Data: versi JS dari checkpoints/clean_data.csv (bisa dibuka langsung tanpa server) -->
+<script src="../checkpoints/clean_data.js"></script>
+<style>
+  :root { color-scheme: dark; --bg:#14110f; --card:#201a16; --line:#3a2f28; --text:#f3ece6; --muted:#b9a99b; --accent:#e0a458; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding:24px 32px 8px; display:flex; flex-wrap:wrap; gap:16px; align-items:flex-end; justify-content:space-between; }
+  h1 { margin:0; font-size:30px; } .sub { color:var(--muted); margin-top:4px; }
+  #filters { display:flex; gap:12px; flex-wrap:wrap; }
+  #filters label { font-size:13px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
+  select { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:15px; min-width:150px; }
+  main { padding:8px 32px 32px; display:grid; gap:20px; }
+  .grid-kpi { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:16px; }
+  .grid-chart { display:grid; grid-template-columns:repeat(auto-fit, minmax(480px, 1fr)); gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 20px; }
+  .kpi .label { color:var(--muted); font-size:14px; } .kpi .value { font-size:32px; font-weight:700; color:var(--accent); margin-top:6px; }
+  .kpi .note { color:var(--muted); font-size:12px; margin-top:4px; }
+  .card h2 { margin:0 0 12px; font-size:18px; }
+  .chart-box { position:relative; height:320px; }
+  table { width:100%; border-collapse:collapse; font-size:15px; }
+  th, td { padding:8px 10px; border-bottom:1px solid var(--line); text-align:right; }
+  th:first-child, td:first-child { text-align:left; } th { color:var(--muted); font-weight:600; }
+  tr.total td { font-weight:700; border-top:2px solid var(--accent); }
+  .cerita { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:16px; }
+  .cerita b { color:var(--accent); display:block; margin-bottom:4px; }
+  footer { color:var(--muted); font-size:13px; padding:0 32px 24px; }
+  #error { background:#7f1d1d; color:#fff; padding:12px 32px; font-weight:600; white-space:pre-wrap; }
+  #loader { text-align:center; padding:48px; }
+</style>
+</head>
+<body>
+<div id="error" hidden></div>
+<header>
+  <div><h1 id="judul"></h1><div class="sub" id="subjudul"></div></div>
+  <div id="filters"></div>
+</header>
+<main id="main"></main>
+<footer id="footer"></footer>
+
+<script>
+/* ======================= KONFIGURASI — UBAH HANYA BLOK INI ======================= */
+const CONFIG = {
+  judul: "Dashboard Penjualan Kopi Kawi",
+  subjudul: "Jan–Nov 2026 · 5 cabang di Malang",
+  kpi: ["pendapatan", "transaksi", "aov"],
+  grafik: [
+    { judul: "Pendapatan per bulan", dimensi: "bulan", ukuran: "pendapatan", tipe: "line" },
+    { judul: "Pendapatan per cabang", dimensi: "cabang", ukuran: "pendapatan", tipe: "bar" }
+  ],
+  tabel: { judul: "Ringkasan per cabang", dimensi: "cabang", kolom: ["pendapatan", "transaksi", "aov", "margin"] },
+  filter: ["cabang"],
+  cerita: null  // opsional: { what: "...", so_what: "...", now_what: "..." }
+};
+/* ================================================================================== */
+</script>
+
+<script>
+/* MESIN DASHBOARD — jangan diubah. Semua angka dihitung dengan definisi KPI resmi. */
+(function () {
+  const $ = (id) => document.getElementById(id);
+  function tampilkanError(msg) { const e = $("error"); e.hidden = false; e.textContent += (e.textContent ? "\n" : "") + "⚠️ " + msg; }
+  window.addEventListener("error", (e) => tampilkanError(e.message));
+
+  const UKURAN = {
+    pendapatan:          { label: "Total pendapatan", fmt: "rp" },
+    laba_kotor:          { label: "Laba kotor", fmt: "rp" },
+    hpp:                 { label: "Total HPP", fmt: "rp" },
+    transaksi:           { label: "Jumlah transaksi", fmt: "int" },
+    qty:                 { label: "Item terjual", fmt: "int" },
+    aov:                 { label: "AOV (rata-rata per transaksi)", fmt: "rp" },
+    margin:              { label: "Margin kotor", fmt: "pct" },
+    item_per_transaksi:  { label: "Item per transaksi", fmt: "dec" },
+  };
+  const KPI_KHUSUS = {
+    produk_terlaris: { label: "Produk terlaris (item)", dimensi: "produk", ukuran: "qty" },
+    cabang_terbaik:  { label: "Cabang pendapatan tertinggi", dimensi: "cabang", ukuran: "pendapatan" },
+    jam_tersibuk:    { label: "Jam tersibuk (transaksi)", dimensi: "jam", ukuran: "transaksi" },
+    hari_tersibuk:   { label: "Hari tersibuk (transaksi)", dimensi: "hari", ukuran: "transaksi" },
+    kategori_terbesar: { label: "Kategori pendapatan terbesar", dimensi: "kategori", ukuran: "pendapatan" },
+  };
+  const DIMENSI = {
+    bulan: "bulan", tanggal: "tanggal", hari: "hari", jam: "jam_ke", cabang: "cabang", tipe_cabang: "tipe_cabang",
+    produk: "nama_produk", kategori: "kategori", kanal: "kanal", metode_bayar: "metode_bayar",
+  };
+  const URUT_ALAMI = ["bulan", "tanggal", "hari", "jam"];
+  const HARI = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"];
+  const BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+  const WARNA = ["#e0a458", "#8fb996", "#6fa8dc", "#d96c6c", "#b48ead", "#f2d0a4", "#7fc8c0", "#c0a080", "#9aa5b1", "#e6c84f"];
+  const ANGKA = ["qty", "harga_satuan", "hpp_satuan", "pendapatan", "hpp_total", "laba_kotor", "jam_ke"];
+
+  const rp = new Intl.NumberFormat("id-ID");
+  function fmt(v, jenis, ringkas) {
+    if (v === null || v === undefined || Number.isNaN(v)) return "–";
+    if (jenis === "pct") return (v * 100).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + "%";
+    if (jenis === "dec") return v.toLocaleString("id-ID", { maximumFractionDigits: 2 });
+    if (jenis === "int") return rp.format(Math.round(v));
+    if (ringkas && Math.abs(v) >= 1e9) return "Rp " + (v / 1e9).toLocaleString("id-ID", { maximumFractionDigits: 2 }) + " M";
+    if (ringkas && Math.abs(v) >= 1e6) return "Rp " + (v / 1e6).toLocaleString("id-ID", { maximumFractionDigits: 1 }) + " jt";
+    return "Rp " + rp.format(Math.round(v));
+  }
+  function labelNilai(dim, k) {
+    if (dim === "bulan" && /^\d{4}-\d{2}$/.test(k)) return BULAN[+k.slice(5) - 1] + " " + k.slice(2, 4);
+    if (dim === "jam") return String(k).padStart(2, "0") + ":00";
+    return String(k);
+  }
+
+  // ---------- data ----------
+  function dariKolom(p) {
+    return p.rows.map((r) => { const o = {}; p.columns.forEach((c, i) => (o[c] = r[i])); return o; });
+  }
+  function parseCSV(teks) {
+    const baris = []; let f = "", row = [], q = false;
+    for (let i = 0; i < teks.length; i++) {
+      const c = teks[i];
+      if (q) { if (c === '"' && teks[i + 1] === '"') { f += '"'; i++; } else if (c === '"') q = false; else f += c; }
+      else if (c === '"') q = true;
+      else if (c === ",") { row.push(f); f = ""; }
+      else if (c === "\n" || c === "\r") { if (c === "\r" && teks[i + 1] === "\n") i++; row.push(f); baris.push(row); row = []; f = ""; }
+      else f += c;
+    }
+    if (f || row.length) { row.push(f); baris.push(row); }
+    const kol = baris.shift();
+    return dariKolom({ columns: kol, rows: baris.filter((r) => r.length === kol.length) });
+  }
+  function rapikan(rows) {
+    rows.forEach((r) => ANGKA.forEach((k) => { if (r[k] === "" || r[k] === undefined) r[k] = null; else r[k] = Number(r[k]); }));
+    const wajib = ["id_transaksi", "bulan", "cabang", "nama_produk", "pendapatan", "laba_kotor", "qty"];
+    const kurang = wajib.filter((k) => !(k in (rows[0] || {})));
+    if (kurang.length) throw new Error("Kolom tidak ditemukan: " + kurang.join(", ") + ". Pakai checkpoints/clean_data.csv.");
+    return rows;
+  }
+
+  // ---------- hitung (definisi KPI resmi) ----------
+  function agregat(rows) {
+    let pendapatan = 0, laba = 0, hpp = 0, qty = 0; const trx = new Set();
+    for (const r of rows) { pendapatan += r.pendapatan; laba += r.laba_kotor; hpp += r.hpp_total || 0; qty += r.qty; trx.add(r.id_transaksi); }
+    const n = trx.size;
+    return { pendapatan, laba_kotor: laba, hpp, qty, transaksi: n,
+             aov: n ? pendapatan / n : null,               // per TRANSAKSI (id_transaksi unik), bukan per baris/item
+             margin: pendapatan ? laba / pendapatan : null,
+             item_per_transaksi: n ? qty / n : null };
+  }
+  function kelompok(rows, dim, urutUkuran, top) {
+    const kol = DIMENSI[dim], peta = new Map();
+    for (const r of rows) {
+      const k = r[kol];
+      if (k === null || k === "" || k === undefined) continue;
+      if (!peta.has(k)) peta.set(k, []);
+      peta.get(k).push(r);
+    }
+    let hasil = [...peta].map(([k, rs]) => ({ kunci: k, ...agregat(rs) }));
+    if (URUT_ALAMI.includes(dim)) {
+      hasil.sort((a, b) => dim === "hari" ? HARI.indexOf(a.kunci) - HARI.indexOf(b.kunci) : (a.kunci > b.kunci ? 1 : -1));
+    } else {
+      hasil.sort((a, b) => (b[urutUkuran] ?? 0) - (a[urutUkuran] ?? 0));
+    }
+    if (top) hasil = hasil.slice(0, top);
+    return hasil;
+  }
+
+  // ---------- validasi konfigurasi ----------
+  function cekConfig() {
+    const salah = [];
+    const cekU = (u, d) => [].concat(u).forEach((x) => { if (!UKURAN[x]) salah.push(`ukuran "${x}" (${d}) tidak dikenal. Pilihan: ${Object.keys(UKURAN).join(", ")}`); });
+    const cekD = (x, d) => { if (!DIMENSI[x]) salah.push(`dimensi "${x}" (${d}) tidak dikenal. Pilihan: ${Object.keys(DIMENSI).join(", ")}`); };
+    (CONFIG.kpi || []).forEach((k) => { if (!UKURAN[k] && !KPI_KHUSUS[k]) salah.push(`kpi "${k}" tidak dikenal. Pilihan: ${[...Object.keys(UKURAN), ...Object.keys(KPI_KHUSUS)].join(", ")}`); });
+    (CONFIG.grafik || []).forEach((g, i) => { cekD(g.dimensi, "grafik " + (i + 1)); cekU(g.ukuran, "grafik " + (i + 1)); if (g.seri) cekD(g.seri, "seri grafik " + (i + 1)); });
+    [].concat(CONFIG.tabel || []).forEach((t, i) => { cekD(t.dimensi, "tabel " + (i + 1)); cekU(t.kolom || [], "tabel " + (i + 1)); });
+    (CONFIG.filter || []).forEach((f) => cekD(f, "filter"));
+    salah.forEach(tampilkanError);
+  }
+
+  // ---------- tampilan ----------
+  let DATA = [], grafikAktif = [];
+  const pilihan = {};
+
+  function dataTersaring() {
+    return DATA.filter((r) => Object.entries(pilihan).every(([d, v]) => v === "__semua__" || String(r[DIMENSI[d]]) === v));
+  }
+
+  function buatFilter() {
+    const wadah = $("filters");
+    (CONFIG.filter || []).forEach((d) => {
+      if (!DIMENSI[d]) return;
+      const nilai = kelompok(DATA, d, "pendapatan").map((g) => g.kunci);
+      if (!URUT_ALAMI.includes(d)) nilai.sort();
+      const lbl = document.createElement("label");
+      lbl.textContent = d.replace("_", " ");
+      const sel = document.createElement("select");
+      sel.innerHTML = `<option value="__semua__">Semua</option>` + nilai.map((v) => `<option value="${v}">${labelNilai(d, v)}</option>`).join("");
+      sel.onchange = () => { pilihan[d] = sel.value; render(); };
+      pilihan[d] = "__semua__";
+      lbl.appendChild(sel); wadah.appendChild(lbl);
+    });
+  }
+
+  function kartuKPI(rows) {
+    const total = agregat(rows);
+    return (CONFIG.kpi || []).map((k) => {
+      if (UKURAN[k]) {
+        return `<div class="card kpi"><div class="label">${UKURAN[k].label}</div><div class="value">${fmt(total[k], UKURAN[k].fmt, true)}</div></div>`;
+      }
+      const s = KPI_KHUSUS[k]; if (!s) return "";
+      const g = kelompok(rows, s.dimensi, s.ukuran).sort((a, b) => b[s.ukuran] - a[s.ukuran])[0];
+      const isi = g ? labelNilai(s.dimensi, g.kunci) : "–";
+      const cat = g ? `${fmt(g[s.ukuran], UKURAN[s.ukuran].fmt)} ${UKURAN[s.ukuran].label.toLowerCase()}` : "";
+      return `<div class="card kpi"><div class="label">${s.label}</div><div class="value" style="font-size:24px">${isi}</div><div class="note">${cat}</div></div>`;
+    }).join("");
+  }
+
+  function buatGrafik(canvas, g, rows) {
+    const tipe = g.tipe || "bar";
+    const ukuran = [].concat(g.ukuran);
+    let labels, datasets;
+    if (g.seri) {
+      const u = ukuran[0];
+      const sumbu = kelompok(rows, g.dimensi, u, g.top).map((x) => x.kunci);
+      const seri = kelompok(rows, g.seri, u, g.top_seri || 6).map((x) => x.kunci);
+      labels = sumbu.map((k) => labelNilai(g.dimensi, k));
+      const kosong = ["aov", "margin", "item_per_transaksi"].includes(u) ? null : 0;   // rasio tanpa transaksi = tidak ada nilai, bukan 0
+      datasets = seri.map((s, i) => {
+        const peta = new Map(kelompok(rows.filter((r) => r[DIMENSI[g.seri]] === s), g.dimensi, u).map((x) => [x.kunci, x[u]]));
+        return { label: labelNilai(g.seri, s), data: sumbu.map((k) => peta.get(k) ?? kosong), _fmt: UKURAN[u].fmt,
+                 backgroundColor: WARNA[i % WARNA.length], borderColor: WARNA[i % WARNA.length], tension: 0.25 };
+      });
+    } else {
+      const grup = kelompok(rows, g.dimensi, ukuran[0], g.top);
+      labels = grup.map((x) => labelNilai(g.dimensi, x.kunci));
+      const kanan = ukuran.length > 1 && new Set(ukuran.map((u) => UKURAN[u].fmt)).size > 1;
+      datasets = ukuran.map((u, i) => {
+        const bulat = tipe === "doughnut" || tipe === "pie";
+        return { label: UKURAN[u].label, data: grup.map((x) => x[u]), _fmt: UKURAN[u].fmt,
+                 yAxisID: kanan && i > 0 ? "y1" : "y",
+                 backgroundColor: bulat ? grup.map((_, j) => WARNA[j % WARNA.length]) : WARNA[i % WARNA.length],
+                 borderColor: bulat ? "#201a16" : WARNA[i % WARNA.length], tension: 0.25 };
+      });
+    }
+    const horizontal = tipe === "barh";
+    const bulat = tipe === "doughnut" || tipe === "pie";
+    const fmtSumbu = (f) => (v) => fmt(v, f, true);
+    const scales = bulat ? {} : {
+      [horizontal ? "x" : "y"]: { beginAtZero: true, ticks: { callback: fmtSumbu(datasets[0]._fmt) } },
+    };
+    if (!bulat && datasets.some((d) => d.yAxisID === "y1")) {
+      scales.y1 = { position: "right", beginAtZero: true, grid: { drawOnChartArea: false }, ticks: { callback: fmtSumbu(datasets.find((d) => d.yAxisID === "y1")._fmt) } };
+    }
+    return new Chart(canvas, {
+      type: horizontal ? "bar" : tipe,
+      data: { labels, datasets },
+      options: {
+        indexAxis: horizontal ? "y" : "x", responsive: true, maintainAspectRatio: false, animation: false, scales,
+        plugins: {
+          legend: { display: datasets.length > 1 || bulat },
+          tooltip: { callbacks: { label: (c) => `${c.dataset.label}: ${fmt(c.raw, c.dataset._fmt)}` } },
+        },
+      },
+    });
+  }
+
+  function tabelHTML(t, rows) {
+    const kolom = t.kolom || ["pendapatan", "transaksi", "aov"];
+    const grup = kelompok(rows, t.dimensi, t.urut || kolom[0], t.top);
+    const total = agregat(rows);
+    const head = `<tr><th>${t.dimensi.replace("_", " ")}</th>${kolom.map((k) => `<th>${UKURAN[k].label}</th>`).join("")}</tr>`;
+    const body = grup.map((g) => `<tr><td>${labelNilai(t.dimensi, g.kunci)}</td>${kolom.map((k) => `<td>${fmt(g[k], UKURAN[k].fmt)}</td>`).join("")}</tr>`).join("");
+    const foot = t.top ? "" : `<tr class="total"><td>Total</td>${kolom.map((k) => `<td>${fmt(total[k], UKURAN[k].fmt)}</td>`).join("")}</tr>`;
+    return `<div class="card"><h2>${t.judul || ""}</h2><table>${head}${body}${foot}</table></div>`;
+  }
+
+  function render() {
+    const rows = dataTersaring();
+    grafikAktif.forEach((c) => c.destroy()); grafikAktif = [];
+    const main = $("main");
+    let html = `<section class="grid-kpi">${kartuKPI(rows)}</section>`;
+    html += `<section class="grid-chart">${(CONFIG.grafik || []).map((g, i) => `<div class="card"><h2>${g.judul || ""}</h2><div class="chart-box"><canvas id="g${i}"></canvas></div></div>`).join("")}</section>`;
+    html += [].concat(CONFIG.tabel || []).map((t) => tabelHTML(t, rows)).join("");
+    const c = CONFIG.cerita;
+    if (c && (c.what || c.so_what || c.now_what)) {
+      html += `<section class="card"><h2>Cerita data</h2><div class="cerita">
+        <div><b>What — apa yang terjadi?</b>${c.what || ""}</div>
+        <div><b>So What — kenapa penting?</b>${c.so_what || ""}</div>
+        <div><b>Now What — apa tindakannya?</b>${c.now_what || ""}</div></div></section>`;
+    }
+    main.innerHTML = rows.length ? html : `<div class="card" id="loader">Tidak ada data untuk filter ini.</div>`;
+    if (!rows.length) return;
+    if (!window.Chart) { tampilkanError("Chart.js tidak termuat (offline & vendor/chart.umd.min.js tidak ditemukan). Grafik tidak tampil."); return; }
+    (CONFIG.grafik || []).forEach((g, i) => grafikAktif.push(buatGrafik($("g" + i), g, rows)));
+  }
+
+  function mulai(rows) {
+    DATA = rapikan(rows);
+    if (window.Chart) {
+      Chart.defaults.color = "#e8ddd3"; Chart.defaults.borderColor = "rgba(255,255,255,0.08)";
+      Chart.defaults.font.size = 14; Chart.defaults.font.family = "system-ui, sans-serif";
+    }
+    cekConfig();
+    buatFilter();
+    const bulan = [...new Set(DATA.map((r) => r.bulan))].sort();
+    $("footer").innerHTML = `Sumber: checkpoints/clean_data.csv · ${rp.format(DATA.length)} baris · periode ${labelNilai("bulan", bulan[0])}–${labelNilai("bulan", bulan[bulan.length - 1])} · ` +
+      `Definisi: AOV = total pendapatan ÷ jumlah transaksi unik (id_transaksi); margin kotor = laba kotor ÷ pendapatan.`;
+    render();
+  }
+
+  $("judul").textContent = CONFIG.judul || "Dashboard";
+  $("subjudul").textContent = CONFIG.subjudul || "";
+  document.title = CONFIG.judul || document.title;
+
+  const inline = document.getElementById("kopi-data");
+  if (window.KOPI_DATA) mulai(dariKolom(window.KOPI_DATA));
+  else if (inline) mulai(dariKolom(JSON.parse(inline.textContent)));
+  else {
+    // Cadangan: data tidak ditemukan -> minta pengguna memilih file CSV
+    $("main").innerHTML = `<div class="card" id="loader"><p>Data belum termuat. Simpan file ini di folder <b>dashboard/</b> repo workshop,<br>
+      atau pilih file <b>checkpoints/clean_data.csv</b> secara manual:</p><input type="file" id="pilih" accept=".csv"></div>`;
+    $("pilih").onchange = (e) => { const r = new FileReader(); r.onload = () => mulai(parseCSV(r.result)); r.readAsText(e.target.files[0]); };
+  }
+})();
+</script>
+</body>
+</html>
